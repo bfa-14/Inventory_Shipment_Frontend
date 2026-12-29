@@ -18,6 +18,10 @@ export interface LateChargePreview {
   toStockBase: number | null
   toCostOfSalesBase: number | null
   problem: string | null
+  /** (124) A BIVAC charge: amountBase is what it will be posted at (the piece it takes, or the typed cost). */
+  isBivac?: boolean
+  amountBase?: number
+  bivacWarehouseCode?: string | null
 }
 
 /** The first refusal a post would give (the post is all or nothing), or null. */
@@ -77,6 +81,33 @@ export function lateChargeSentence(previews: readonly LateChargePreview[], curre
     ? `All ${formatNumber(late.length)} are on goods already received`
     : `Of these, ${formatNumber(late.length)} ${late.length === 1 ? 'is' : 'are'} on goods already received`
   return `${what} (${refs.slice(0, 3).join(', ')}${refs.length > 3 ? ` and ${formatNumber(refs.length - 3)} more` : ''}): ${split}`
+}
+
+/**
+ * (124) What a post confirmation says about the BIVAC charges among those being posted - null when there is none. Each
+ * takes one piece of its BIVAC item out of a warehouse, oldest first, and is posted at what that piece cost (or at the
+ * cost typed for it):
+ *   "It takes 1 pc of its BIVAC out of WH-001 (the oldest piece) and is posted at 120.00 USD."
+ *   "3 of them are BIVAC charges: each takes 1 pc of its BIVAC out of stock (the oldest piece), 320.00 USD in all."
+ */
+export function bivacChargeSentence(previews: readonly LateChargePreview[], currency?: string): string | null {
+  const bivac = previews.filter((p) => p.isBivac && !p.problem)
+  if (bivac.length === 0) return null
+  const total = bivac.reduce((s, p) => s + (p.amountBase ?? 0), 0)
+  if (bivac.length === 1 && previews.length === 1) {
+    const from = bivac[0].bivacWarehouseCode ? ` out of ${bivac[0].bivacWarehouseCode}` : ' out of stock'
+    return `It takes 1 pc of its BIVAC${from} (the oldest piece) and is posted at ${amount(total, currency)}.`
+  }
+  const what = bivac.length === previews.length
+    ? `All ${formatNumber(bivac.length)} are BIVAC charges`
+    : `${formatNumber(bivac.length)} of them ${bivac.length === 1 ? 'is a BIVAC charge' : 'are BIVAC charges'}`
+  return `${what}: each takes 1 pc of its BIVAC out of stock (the oldest piece), ${amount(total, currency)} in all.`
+}
+
+/** The late-charge and BIVAC sentences of a post confirmation, joined; null when neither applies. */
+export function postPreviewSentence(previews: readonly LateChargePreview[], currency?: string): string | null {
+  const parts = [lateChargeSentence(previews, currency), bivacChargeSentence(previews, currency)].filter((p): p is string => p !== null)
+  return parts.length > 0 ? parts.join(' ') : null
 }
 
 /** The fields of a charge row and an allocation the late part reads (ContainerChargeRowDto, ContainerChargeAllocationDto). */

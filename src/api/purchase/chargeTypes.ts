@@ -42,6 +42,11 @@ export interface ChargeTypeDto {
   isRecoverableTax: boolean
   /** Script 102: a deduction lowers the cost (spare parts taken out, a refund); its charges are stored negative. */
   isDeduction: boolean
+  /**
+   * Script 124: a BIVAC charge - a container charge of this type names a BIVAC item and takes one piece of it out of
+   * stock, first in first out. The tick decides it, never the type's code.
+   */
+  isBivac: boolean
   description: string | null
   isActive: boolean
   /** How many charge lines use it. Zero is what makes it deletable. */
@@ -63,6 +68,8 @@ export interface ChargeTypeLookupDto {
   isActive: boolean
   /** A deduction: the amount is typed positive and taken off the cost. */
   isDeduction: boolean
+  /** Script 124: a BIVAC charge (it names a BIVAC item and takes one piece of it out of stock). */
+  isBivac: boolean
 }
 
 export interface ChargeTypeQuery {
@@ -84,6 +91,8 @@ export interface SaveChargeTypeRequest {
   includeInLandedCost: boolean
   isRecoverableTax: boolean
   isDeduction: boolean
+  /** Script 124. It cannot change once container charges use the type. */
+  isBivac: boolean
   description: string | null
   isActive: boolean
   rowVersion?: string | null

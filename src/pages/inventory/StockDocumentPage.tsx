@@ -24,6 +24,7 @@ import { DocumentActionBar, type DocumentAction } from '../../components/documen
 import { DocumentIcons } from '../../components/documents/documentIcons'
 import { DocumentHeaderCard, type DocumentHeaderValue } from '../../components/documents/DocumentHeaderCard'
 import { DocumentLinesGrid, type EditableLine } from '../../components/documents/DocumentLinesGrid'
+import { fifoLineCost, fifoLineDifference } from '../../components/documents/fifoCosts'
 import { DocumentSummary } from '../../components/documents/DocumentSummary'
 import { isoDate, stamp, type DocumentKind } from '../../components/documents/documentKind'
 import { QuickItemSearch } from '../../components/documents/QuickItemSearch'
@@ -58,6 +59,11 @@ const NO_ITEMS: ItemLookupDto[] = []
 const IN_COST_HINT = "The item's last cost (its average when it has none) is applied automatically"
 /** (94) An Out's cost, typed or not, is the average the database applies. */
 const OUT_COST_HINT = 'Average cost is applied automatically'
+/* (124) Under the lines of a BIVAC Out. */
+const FIFO_OUT_NOTE =
+  'A BIVAC item leaves first in first out: each line takes the oldest pieces in its warehouse and their cost. Type a Unit Cost to use another one; clear it to go back.'
+const NO_COSTS_FIFO_NOTE =
+  'You may not see item costs: each line leaves at what its oldest pieces cost (first in first out), or at the cost a colleague typed.'
 /** (94) Under the lines of an editable Inventory In, for a reader without View item costs. */
 const NO_COSTS_IN_NOTE = "You may not see item costs: each line is saved at the item's last cost (its average when it has none)."
 /** (94) Its second sentence, only when the type's cost may be typed: otherwise nobody changes it, the server prices it. */
@@ -209,6 +215,11 @@ export function StockDocumentPage({ kind }: { kind: DocumentKind }) {
      and the quick search to the items with "BIVAC Item" ticked; the server refuses any other on save and
      on post (62000), and the import's check refuses it as an Error row. Read from the type, never the code. */
   const bivacItemsOnly = documentType?.bivacItemsOnly === true
+  /* (124) A BIVAC OUT GOES FIRST IN FIRST OUT: each line's cost is what its oldest pieces in its warehouse cost, proposed
+     by the server as the line is typed, and may be typed instead (the document then carries the typed cost, the stock
+     still gives up the real pieces, and the difference is shown). The document says it once it is read; before that,
+     its type does. */
+  const fifoCosts = kind.direction === -1 && (document?.costTypable ?? bivacItemsOnly)
   const items = !typeMissing && itemList?.bivacOnly === bivacItemsOnly ? itemList.rows : NO_ITEMS
 
   const [header, setHeader] = useState<DocumentHeaderValue>({
@@ -318,6 +329,11 @@ export function StockDocumentPage({ kind }: { kind: DocumentKind }) {
         // The line is then marked: its 0 here is not a cost, and is never sent back as one.
         unitCost: line.unitCost ?? 0,
         costUnknown: line.unitCost === null,
+        // (124) first in first out: typed or not (sent back as read by a reader who sees no cost), and what the pieces cost
+        costTyped: line.costTyped === true,
+        fifoUnitCost: line.fifoUnitCost ?? null,
+        fifoAvailableBase: line.fifoAvailableBase ?? null,
+        fifoOldestDate: line.fifoOldestDate ?? null,
         notes: line.notes ?? '',
         onHandBase: line.onHandBase,
         /* SEEDED WITH THE LINE'S OWN UNIT, not left empty. The Unit cell is a Select whose options
@@ -502,6 +518,11 @@ export function StockDocumentPage({ kind }: { kind: DocumentKind }) {
                   // (94) An item read without its costs (a token older than the reader's permission) proposed 0: the
                   // server prices the line instead.
                   costUnknown: details.averageCost === null,
+                  // (124) another item: a cost typed for the one before is not this one's
+                  costTyped: false,
+                  fifoUnitCost: null,
+                  fifoAvailableBase: null,
+                  fifoOldestDate: null,
                   onHandBase: null,
                 }
               : line,
@@ -675,17 +696,73 @@ export function StockDocumentPage({ kind }: { kind: DocumentKind }) {
     )
   }
 
+  /* ── first in first out (124) ─────────────────────────────────────────────────────────────── */
+
+  /* WHAT EACH LINE'S OLDEST PIECES COST NOW, asked of the server as the lines are typed (a short pause after the last
+     change): the item, the warehouse and the pieces decide it, and lines of the same item and warehouse take the pieces
+     one after the other, in the grid's order. Only for a reader who sees the costs and is editing; the answer never
+     marks the page as changed. Keyed by what was asked, so an answer for lines changed meanwhile is dropped. */
+  const fifoAsk = useMemo(() => {
+    if (!fifoCosts || !drawCosts || !editable) return ''
+    return JSON.stringify(
+      lines
+        .filter((line) => line.itemId !== null && line.warehouseId !== null && line.quantity > 0)
+        .map((line) => [line.key, line.itemId, line.warehouseId, line.quantity * (line.packingFormula || 1), line.packingFormula || 1]),
+    )
+  }, [fifoCosts, drawCosts, editable, lines])
+
+  useEffect(() => {
+    if (fifoAsk === '' || fifoAsk === '[]') return
+    const asked = JSON.parse(fifoAsk) as [string, number, number, number, number][]
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      inventoryLookupsApi
+        .fifoCosts(
+          asked.map(([, itemId, warehouseId, quantityBase], index) => ({ lineNo: index + 1, itemId, warehouseId, quantityBase })),
+          controller.signal,
+        )
+        .then((answers) => {
+          const byKey = new Map(answers.map((a) => [asked[a.lineNo - 1]?.[0], { answer: a, packing: asked[a.lineNo - 1]?.[4] ?? 1 }]))
+          setLines((current) =>
+            current.map((line) => {
+              const found = byKey.get(line.key)
+              if (!found) return line
+              const fifoUnitCost = found.answer.unitCostBase === null ? null : round4(found.answer.unitCostBase * found.packing)
+              return { ...line, fifoUnitCost, fifoAvailableBase: found.answer.availableBase, fifoOldestDate: found.answer.oldestDate }
+            }),
+          )
+        })
+        .catch(() => {
+          /* the line keeps the figure it has; the server prices it at save and at posting whatever the page shows */
+        })
+    }, 250)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [fifoAsk])
+
   /* ── totals ───────────────────────────────────────────────────────────────────────────────── */
 
   const totals = useMemo(() => {
     let quantity = 0
     let cost = 0
+    // (124) a BIVAC Out: what was typed against what the same pieces cost first in first out
+    let typed = 0
+    let typedFifo = 0
+    let typedLines = 0
     for (const line of lines) {
       quantity += line.quantity * (line.packingFormula || 1)
-      cost += line.quantity * line.unitCost
+      cost += line.quantity * (fifoCosts ? fifoLineCost(line, editable) : line.unitCost)
+      const difference = fifoCosts ? fifoLineDifference(line) : null
+      if (difference !== null) {
+        typedLines += 1
+        typed += line.quantity * line.unitCost
+        typedFifo += line.quantity * (line.fifoUnitCost ?? 0)
+      }
     }
-    return { items: lines.length, quantity, cost }
-  }, [lines])
+    return { items: lines.length, quantity, cost, typed, typedFifo, typedLines }
+  }, [lines, fifoCosts, editable])
 
   /* ── saving ───────────────────────────────────────────────────────────────────────────────── */
 
@@ -748,7 +825,14 @@ export function StockDocumentPage({ kind }: { kind: DocumentKind }) {
         /* (94) A cost only when the reader may type it and see it, and the page holds a real one. Null otherwise: on an In
            the server keeps a saved line's cost (by its id) and prices any other line at the item's last cost, else its
            average; an Out takes the average whatever is sent. */
-        unitCost: costIsEditable && drawCosts && !line.costUnknown ? line.unitCost : null,
+        unitCost: fifoCosts
+          ? // (124) a BIVAC Out: only a typed cost, and only from a reader who sees it; null = first in first out
+            line.costTyped && drawCosts ? line.unitCost : null
+          : costIsEditable && drawCosts && !line.costUnknown
+            ? line.unitCost
+            : null,
+        // (124) typed or first in first out; a reader who sees no cost sends what was read, and the server keeps it
+        ...(fifoCosts ? { costTyped: line.costTyped === true } : {}),
         notes: line.notes.trim() || null,
       })),
     }
@@ -1125,9 +1209,32 @@ export function StockDocumentPage({ kind }: { kind: DocumentKind }) {
           costIsEditable={costIsEditable}
           showCosts={drawCosts}
           costHint={kind.direction === 1 ? IN_COST_HINT : OUT_COST_HINT}
+          fifoCosts={fifoCosts}
           warnOnOverdraw={kind.direction === -1}
           readOnly={!editable}
         />
+
+        {/* (124) What was typed against first in first out, for the whole document. */}
+        {fifoCosts && drawCosts && totals.typedLines > 0 && (
+          <Text size="sm" c="dimmed" mt="xs" data-fifo-totals>
+            Typed {formatNumber(totals.typed, 2)} · first in first out {formatNumber(totals.typedFifo, 2)} · difference{' '}
+            <Text span inherit c={Math.abs(totals.typed - totals.typedFifo) < 0.005 ? undefined : 'orange'}>
+              {totals.typed - totals.typedFifo >= 0 ? '+' : '−'}
+              {formatNumber(Math.abs(totals.typed - totals.typedFifo), 2)}
+            </Text>
+            . The stock gives up its real pieces: the difference is shown here, not booked.
+          </Text>
+        )}
+        {fifoCosts && editable && drawCosts && (
+          <Text size="sm" c="dimmed" mt="xs">
+            {FIFO_OUT_NOTE}
+          </Text>
+        )}
+        {fifoCosts && editable && !seesCosts && (
+          <Text size="sm" c="dimmed" mt="xs">
+            {NO_COSTS_FIFO_NOTE}
+          </Text>
+        )}
 
         {editable && kind.direction === 1 && !seesCosts && (
           <Text size="sm" c="dimmed" mt="xs">

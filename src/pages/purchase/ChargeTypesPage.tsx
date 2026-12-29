@@ -199,6 +199,12 @@ export function ChargeTypesPage() {
       render: (c) => <YesNo value={c.isDeduction} />,
     },
     {
+      accessor: 'isBivac',
+      title: 'BIVAC charge',
+      width: 130,
+      render: (c) => <YesNo value={c.isBivac} />,
+    },
+    {
       accessor: 'isActive',
       title: 'Status',
       width: 120,
@@ -401,6 +407,7 @@ const GRID_COLUMNS: GridColumnMeta<ChargeTypeDto>[] = [
   { accessor: 'includeInLandedCost', kind: 'boolean', text: (c) => (c.includeInLandedCost ? 'Yes' : 'No') },
   { accessor: 'isRecoverableTax', kind: 'boolean', text: (c) => (c.isRecoverableTax ? 'Yes' : 'No') },
   { accessor: 'isDeduction', kind: 'boolean', text: (c) => (c.isDeduction ? 'Yes' : 'No') },
+  { accessor: 'isBivac', kind: 'boolean', text: (c) => (c.isBivac ? 'Yes' : 'No') },
   { accessor: 'isActive', kind: 'boolean', text: (c) => (c.isActive ? 'Active' : 'Inactive') },
   { accessor: 'description', text: (c) => c.description ?? '' },
 ]

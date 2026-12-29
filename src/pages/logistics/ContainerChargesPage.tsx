@@ -21,7 +21,7 @@ import { BulkActionsBar } from '../../components/documents/BulkActionsBar'
 import { dateLabel, isoDate } from '../../components/documents/documentKind'
 import { formatMoney, formatNumber } from '../../components/format'
 import { ChargeDrawer } from '../../components/logistics/ChargeDrawer'
-import { lateChargeSentence, postPreviewProblem } from '../../components/logistics/lateCharges'
+import { postPreviewProblem, postPreviewSentence } from '../../components/logistics/lateCharges'
 import { NewChargeModal } from '../../components/logistics/NewChargeModal'
 import { confirm } from '../../components/ui/confirm'
 import { DataTable, type DataTableColumn } from '../../components/ui/DataTable'
@@ -196,7 +196,7 @@ export function ContainerChargesPage() {
         notify.error(problem)
         return { refused: true }
       }
-      return { refused: false, sentence: lateChargeSentence(previews, baseCode) }
+      return { refused: false, sentence: postPreviewSentence(previews, baseCode) }
     } catch {
       return undefined
     }

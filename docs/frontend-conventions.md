@@ -2808,12 +2808,8 @@ order card's Ref. never wraps and its Status badge keeps its whole word (`WHOLE_
 - **Receive goods… reads `receiveBlockedReason`** from the container (list row, page, Next step): disabled with that
   sentence, never a rule re-written in the page. On an order or an invoice the button is hidden (not disabled) when its
   reason is the "travels in containers" one (`ORDER_IN_CONTAINERS_TEXT`, `INVOICE_IN_CONTAINERS_TEXT`).
-- **A BIVAC charge in New charge**: when the charge type's code is `BIVAC_CHARGE_CODE`, "Which BIVAC?" replaces the
-  currency, rate, amount and split; the per-container amounts come from the item's port costs, the total is read-only, and
-  the options are re-read when the containers change (answers kept with the key they were read for, never cleared in an
-  effect). The charge drawer shows "BIVAC item" and "BIVAC Out" (a link with View BIVAC Out).
-- **Cards that save on their own** on Item Definition ("BIVAC cost per port", like "Stock levels per warehouse"): plain
-  buttons, a "Save costs" disabled with its reason until something changed and every row is complete.
+- **A BIVAC charge in New charge**: rewritten by script 124 - see **BIVAC items: first in first out** (the type's
+  `isBivac` tick decides, never its code; the costs per port and their Item Definition card are gone).
 - **Lead time per shortage line**: each line's NumberInput holds only a typed value; its placeholder is the worked-out one
   (`lineLeadTime`), and a dimmed line under it says where it comes from (`leadTimeSourceText`). A line whose lead time is
   the plan's follows the header as it is typed. Only the typed value is sent (`leadTimeMonths` on the line).
@@ -3042,3 +3038,46 @@ which comes with the order's defaults (`useContainerOrderDefaults`: `orderDate`)
 the pick is `undefined` until the user changes the field, so the order's date arrives when the defaults do, and a date
 picked or emptied by hand is kept. While it is the order's, the field says "The purchase order's date" under its
 label. Today only while the defaults load, or from an older API without `orderDate`.
+
+## BIVAC items: first in first out (script 124, prompt 54)
+
+A BIVAC item's pieces keep the cost they came in at and leave oldest first, per warehouse. The server works the cost
+out; the pages show its proposal and let a cost be typed instead. Three places:
+
+- **A cost that is proposed, and may be typed** (BIVAC Out's Unit Cost, a BIVAC charge's Cost): a `NumberInput` that
+  holds only a TYPED value. Empty means first in first out, and its **placeholder is the server's proposal**; under it a
+  dimmed line says which it is ("First in first out" with the oldest piece's date in a tooltip, or "Typed · Use first in
+  first out", a link that clears it). The page sends `costTyped` and a cost only when one is typed; it never sends the
+  proposal back as a cost. The same shape as the lead time of a shortage line.
+- **BIVAC Out** (`StockDocumentPage`, `DocumentLinesGrid` with `fifoCosts`, `components/documents/fifoCosts.ts`): the
+  document says `costTypable` (before it is read, the type's `bivacItemsOnly`). The proposals are asked of
+  `POST api/inventory/stock/fifo-costs` 250 ms after the last change of an item, warehouse, unit or quantity, for every
+  complete line at once (lines of the same item and warehouse take the pieces in turn), keyed by what was asked so a
+  late answer is dropped, and never mark the page as changed. A typed line shows "difference +x" under its Total Cost and
+  the page a line "Typed … · first in first out … · difference …" - shown, not booked. Without View item costs there
+  is no cost, no difference and no proposal call: the line goes back with `costTyped` as it was read and no cost, and a
+  note says the lines leave first in first out.
+- **A BIVAC charge** (`NewChargeModal`, `ChargeDrawer`): the charge type's `isBivac` decides (Configuration › Charge
+  Types, "BIVAC charge"; a deduction cannot be one). "Which BIVAC?" lists the items with their pieces in stock; then one
+  row per container with its **Warehouse** (empty = the container's own; the reader's usable warehouses at the bottom of
+  the tree) and its **Cost** (the rule above). `POST container-charges/bivac-options` is asked again when the
+  containers, the item or a warehouse change; the last answer stays on screen meanwhile. A container without a piece
+  may still be saved as a draft, with an orange alert: its post is refused. The request sends `bivac` only for the
+  containers with a chosen warehouse or a typed cost; the total is the sum of the rows and is not typed. The drawer
+  edits a draft's warehouse and cost the same way (`bivacWarehouseId`, `bivacCostTyped`; the currency is locked to the
+  base one) and shows "Taken from" and "Cost" once posted.
+- **The post confirmations** (`lateCharges.ts`: `postPreviewSentence`) ask the preview for every charge, not only on a
+  received container: a BIVAC charge says "It takes 1 pc of its BIVAC out of WH-001 (the oldest piece) and is posted at
+  120.00 USD.", and a refusal the post would give (no piece left) is said instead of the dialog.
+- **A date-time that is a day** (`oldestDate`): cut to its first 10 characters before `formatDateOnly`, which reads
+  "yyyy-MM-dd" only.
+
+## Stock Valuation's criteria (script 124)
+
+`StockValuationPage` reads `GET api/inventory/valuation` with its criteria: Warehouse, **Up to date** (a `DateInput`
+not after today; today or empty is sent as no date, which is "now"), **Item family** (with the families under it),
+**Cost** (a `Select`, Average cost / Last cost, never deselected) and the switch **Include BIVAC** (off). The export
+takes the same criteria. A sentence over the grid (`data-valuation-criteria`) says what the figures are; the cost
+column is named after the basis and each row says where its cost comes from under the figure ("first in first out",
+"purchase 12/10/2026", "Inventory In 05/10/2026", orange "no last cost: average"). A BIVAC item carries a "BIVAC"
+badge. Rows are keyed by item and warehouse.

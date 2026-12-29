@@ -55,7 +55,6 @@ import { COUNTRIES, countryLabel, findCountry } from '../../data/countries'
 import { PERMISSIONS } from '../../navigation'
 import { CONTENT_BG } from '../../theme'
 import { ItemImageCard } from './ItemImageCard'
-import { ItemBivacPortCostsCard } from './ItemBivacPortCostsCard'
 import { ItemStockLevelsCard } from './ItemStockLevelsCard'
 import { ItemAuditCard, ItemQuickLinksCard, ItemStockCard } from './ItemSideCards'
 import { ItemUnitFormModal } from './ItemUnitFormModal'
@@ -1480,11 +1479,12 @@ function ItemDetails() {
                             <Group gap="xl" wrap="wrap" mt="xs">
                               <Group gap={6}>
                                 <Checkbox label="BIVAC Item" {...form.getInputProps('isBivac', { type: 'checkbox' })} />
+                                {/* (124) What ticking it does: the pieces keep their own cost and leave oldest first. */}
                                 <Tooltip
-                                  label="BIVAC-inspected item - documents are handled in the Shipment module"
+                                  label="A BIVAC item leaves stock first in first out: each piece goes out at the cost it came in at (BIVAC Out, and the BIVAC charge of a container). Other items leave at the average cost."
                                   withArrow
                                   multiline
-                                  w={260}
+                                  w={300}
                                 >
                                   <ThemeIcon variant="subtle" color="gray" size="sm" aria-label="About BIVAC">
                                     <IconInfoCircle size={16} />
@@ -1500,9 +1500,14 @@ function ItemDetails() {
                                   BIVAC
                                 </Text>
                                 {item.isBivac ? (
-                                  <Badge variant="light" color="orange">
-                                    BIVAC
-                                  </Badge>
+                                  <>
+                                    <Badge variant="light" color="orange">
+                                      BIVAC
+                                    </Badge>
+                                    <Text fz="xs" c="dimmed" data-bivac-fifo-hint>
+                                      leaves stock first in first out
+                                    </Text>
+                                  </>
                                 ) : (
                                   <Text fz="sm">No</Text>
                                 )}
@@ -1530,11 +1535,6 @@ function ItemDetails() {
                       itemLoaded={item !== null}
                       canEdit={canEditLevels}
                     />
-                  ) : null}
-
-                  {/* (97) What a BIVAC charge costs at each port: a saved BIVAC item only. */}
-                  {item?.isBivac && itemId !== null ? (
-                    <ItemBivacPortCostsCard itemId={itemId} itemCode={item.itemCode} canEdit={canEdit} />
                   ) : null}
 
                   <Card radius="lg" p="lg" withBorder>

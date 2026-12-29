@@ -14,7 +14,7 @@ import { notify } from '../ui/notify'
 import { RowActions } from '../ui/RowActions'
 import { ApplyChargeModal } from './ApplyChargeModal'
 import { ChargeDrawer } from './ChargeDrawer'
-import { lateChargeSentence, postPreviewProblem } from './lateCharges'
+import { postPreviewProblem, postPreviewSentence } from './lateCharges'
 import { NewChargeModal } from './NewChargeModal'
 import { WHOLE_BADGE } from './movementContainers'
 
@@ -90,22 +90,21 @@ export function ContainerChargesCard({ container, onChanged, onDocumentsChanged 
       container.status === OFFLOADED
         ? `Post ${row.chargeName}? The goods are received: the item costs will be adjusted.`
         : `Post ${row.chargeName}? It is locked once posted and counts in the item costs.`
-    if (container.status === OFFLOADED) {
-      // (118) the split before the click: what goes to the average cost of the pieces still in stock, what to cost of
-      // sales; a refusal the post would give is said now. An API without the preview keeps the sentence above.
-      try {
-        const previews = await containerChargesApi.postPreview([row.id])
-        const problem = postPreviewProblem(previews)
-        if (problem) {
-          notify.error(problem)
-          onChanged()
-          return
-        }
-        const sentence = lateChargeSentence(previews)
-        if (sentence) message = `Post ${row.chargeName}? ${sentence}`
-      } catch {
-        // the usual sentence
+    // (118, 124) said before the click: the split of a late charge (what goes to the average cost of the pieces still in
+    // stock, what to cost of sales), the piece a BIVAC charge takes and its cost; a refusal the post would give is said
+    // now. An API without the preview keeps the sentence above.
+    try {
+      const previews = await containerChargesApi.postPreview([row.id])
+      const problem = postPreviewProblem(previews)
+      if (problem) {
+        notify.error(problem)
+        onChanged()
+        return
       }
+      const sentence = postPreviewSentence(previews)
+      if (sentence) message = `Post ${row.chargeName}? ${sentence}`
+    } catch {
+      // the usual sentence
     }
     const go = await confirm({ title: 'Post charge', message, confirmLabel: 'Post' })
     if (!go) return

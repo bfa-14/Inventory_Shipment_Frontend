@@ -4,7 +4,14 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { lateChargeSentence, lateChargesByLine, postPreviewProblem, type LateChargePreview } from '../../src/components/logistics/lateCharges.ts'
+import {
+  bivacChargeSentence,
+  lateChargeSentence,
+  lateChargesByLine,
+  postPreviewProblem,
+  postPreviewSentence,
+  type LateChargePreview,
+} from '../../src/components/logistics/lateCharges.ts'
 
 function preview(p: Partial<LateChargePreview>): LateChargePreview {
   return {
@@ -75,4 +82,28 @@ test('the late part per container line: posted charges after the receipt only', 
     { chargeId: 5, containerLineId: 11, amountBase: 50 },
   ]
   assert.deepEqual([...lateChargesByLine(charges, allocations)], [[10, 287.68], [11, 588.24]])
+})
+
+// (124) A BIVAC charge takes one piece of its item out of a warehouse, oldest first, and is posted at what it cost.
+test('a BIVAC charge: the piece it takes and what it is posted at', () => {
+  const before = { afterReceipt: false, toStockBase: null, toCostOfSalesBase: null }
+  const bivac = preview({ ...before, isBivac: true, amountBase: 120, bivacWarehouseCode: 'WH-001' })
+  assert.equal(bivacChargeSentence([preview(before)]), null)
+  assert.equal(
+    bivacChargeSentence([bivac], 'USD'),
+    'It takes 1 pc of its BIVAC out of WH-001 (the oldest piece) and is posted at 120.00 USD.',
+  )
+  assert.equal(
+    bivacChargeSentence([bivac, preview({ ...before, isBivac: true, amountBase: 80.5 }), preview(before)], 'USD'),
+    '2 of them are BIVAC charges: each takes 1 pc of its BIVAC out of stock (the oldest piece), 200.50 USD in all.',
+  )
+  // a refused one is said by postPreviewProblem, never counted here
+  assert.equal(bivacChargeSentence([preview({ ...before, isBivac: true, amountBase: 120, problem: 'No piece left.' })]), null)
+  // neither late nor BIVAC: the usual confirmation
+  assert.equal(postPreviewSentence([preview(before)]), null)
+  // a late BIVAC charge says both
+  const late = preview({ isBivac: true, amountBase: 100, bivacWarehouseCode: 'WH-001', toStockBase: 100, toCostOfSalesBase: 0 })
+  const said = postPreviewSentence([late], 'USD') ?? ''
+  assert.ok(said.startsWith("KTG-2026-0031's goods are received"), said)
+  assert.ok(said.endsWith('It takes 1 pc of its BIVAC out of WH-001 (the oldest piece) and is posted at 100.00 USD.'), said)
 })

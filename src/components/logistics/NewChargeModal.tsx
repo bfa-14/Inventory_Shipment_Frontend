@@ -20,7 +20,6 @@ import { IconSend } from '@tabler/icons-react'
 import { ApiError } from '../../api/http'
 import {
   ALLOCATION_METHODS,
-  BIVAC_CHARGE_CODE,
   containerChargesApi,
   SPLIT_RULES,
   type AllocationMethod,
@@ -30,15 +29,15 @@ import {
 } from '../../api/logistics/containerCharges'
 import { containersApi, type ContainerLookupDto } from '../../api/logistics/containers'
 import { movementsApi, type MovementContainerDto, type MovementListDto } from '../../api/logistics/movements'
-import { itemsApi } from '../../api/inventory/items'
 import { currenciesApi } from '../../api/masterdata/currencies'
 import { partiesApi } from '../../api/masterdata/parties'
+import { warehousesApi } from '../../api/masterdata/warehouses'
 import { allocationMethodLabel, chargeTypesApi, type ChargeTypeLookupDto } from '../../api/purchase/chargeTypes'
 import { purchaseDocumentsApi } from '../../api/purchase/documents'
-import type { CurrencyLookupDto, PartyLookupDto } from '../../api/types'
+import type { CurrencyLookupDto, PartyLookupDto, WarehouseLookupDto } from '../../api/types'
 import { useAuth } from '../../auth/useAuth'
 import { PERMISSIONS } from '../../navigation'
-import { currencyLabel, formatMoney, formatNumber, numberInputValue, todayDateOnly } from '../format'
+import { currencyLabel, formatDateOnly, formatMoney, formatNumber, numberInputValue, todayDateOnly } from '../format'
 import { FormModal } from '../ui/FormModal'
 import { notify } from '../ui/notify'
 import { SearchMultiSelect, SearchSelect, type SearchOption, type SearchOptionsLoader } from '../ui/SearchSelect'
@@ -172,11 +171,15 @@ function NewChargeDialog({
   const [notes, setNotes] = useState('')
   // (113) Cash: posting the charge also pays its provider; On account: payable to it.
   const [payment, setPayment] = useState<ChargePaymentForm>(ON_ACCOUNT)
-  // (97) A BIVAC / Inspection charge names its BIVAC item and takes that item's cost at each container's port.
+  // (97, 124) A BIVAC charge names its BIVAC item; each container takes one piece of it out of a warehouse, first in
+  // first out, and is charged what that piece cost - or the cost typed for it.
   const [bivacItemId, setBivacItemId] = useState<string | null>(null)
+  // Per container: the warehouse chosen (absent = the container's own) and a typed cost (absent = first in first out).
+  const [bivacWarehouses, setBivacWarehouses] = useState<Record<number, string>>({})
+  const [bivacTyped, setBivacTyped] = useState<Record<number, number>>({})
+  const [warehouses, setWarehouses] = useState<WarehouseLookupDto[]>([])
   // Each answer is kept with what it was read for, so a stale one is never shown (and no effect has to clear it).
   const [bivacOptionsRead, setBivacOptionsRead] = useState<{ key: string; data: BivacChargeOptionsDto } | null>(null)
-  const [bivacCostsRead, setBivacCostsRead] = useState<{ itemId: string; costs: Map<number, number> } | null>(null)
 
   /* The errors are shown only after a first Save, then follow what is typed: a field corrected loses its red at once. */
   const [attempted, setAttempted] = useState(false)
@@ -191,7 +194,8 @@ function NewChargeDialog({
   const currency = currencies.find((c) => String(c.id) === currencyId)
   const isBase = currency?.isBaseCurrency ?? true
   const chargeType = chargeTypes.find((t) => String(t.id) === chargeTypeId)
-  const isBivac = chargeType?.chargeCode.trim().toUpperCase() === BIVAC_CHARGE_CODE
+  // (124) The type's tick says it (Configuration › Charge Types), never its code.
+  const isBivac = chargeType?.isBivac === true
   // Script 102: a deduction (spare parts taken out, a refund) is typed positive; the server stores it negative.
   const isDeduction = chargeType?.isDeduction === true
 
@@ -302,37 +306,59 @@ function NewChargeDialog({
     [currencies],
   )
 
-  // (97) The BIVAC items the chosen containers may take, read again whenever the containers change.
+  // (124) The BIVAC items, and - once one is chosen - the piece each container would take from its warehouse: read again
+  // whenever the containers, the item or a warehouse change. Containers sharing a warehouse take its pieces in turn.
   const containerKey = containerIds.join(',')
+  const warehouseKey = containerIds.map((id) => bivacWarehouses[Number(id)] ?? '').join(',')
+  const optionsKey = `${containerKey}|${bivacItemId ?? ''}|${warehouseKey}`
   useEffect(() => {
     if (!isBivac || containerKey === '') return
+    const [ids, item, chosenWarehouses] = optionsKey.split('|')
+    const warehouseOf = chosenWarehouses.split(',')
     const controller = new AbortController()
     containerChargesApi
-      .bivacOptions(containerKey.split(',').map(Number), controller.signal)
-      .then((answer) => setBivacOptionsRead({ key: containerKey, data: answer }))
+      .bivacOptions(
+        {
+          containerIds: ids.split(',').map(Number),
+          containers: ids
+            .split(',')
+            .map((id, index) => ({ containerId: Number(id), warehouseId: warehouseOf[index] ? Number(warehouseOf[index]) : null }))
+            .filter((c) => c.warehouseId !== null),
+          itemId: item ? Number(item) : null,
+        },
+        controller.signal,
+      )
+      .then((answer) => setBivacOptionsRead({ key: optionsKey, data: answer }))
       .catch((err) => {
         if (!controller.signal.aborted) notify.error(err instanceof ApiError ? err.message : 'The BIVAC items could not be loaded.')
       })
     return () => controller.abort()
-  }, [isBivac, containerKey])
+  }, [isBivac, containerKey, optionsKey])
 
+  // The warehouses a piece may be taken from: the reader's own (script 92), active, at the bottom of the tree.
   useEffect(() => {
-    if (!isBivac || bivacItemId === null) return
-    const controller = new AbortController()
-    itemsApi
-      .bivacPortCosts(Number(bivacItemId), controller.signal)
-      .then((rows) => setBivacCostsRead({ itemId: bivacItemId, costs: new Map(rows.map((r) => [r.portId, r.costBase])) }))
-      .catch(() => {})
-    return () => controller.abort()
-  }, [isBivac, bivacItemId])
-
-  const bivacOptions = isBivac && bivacOptionsRead?.key === containerKey ? bivacOptionsRead.data : null
-  const bivacCosts = bivacCostsRead !== null && bivacCostsRead.itemId === bivacItemId ? bivacCostsRead.costs : null
-  const bivacOption = bivacOptions?.items.find((o) => String(o.itemId) === bivacItemId) ?? null
-  const bivacPortOf = useMemo(
-    () => new Map((bivacOptions?.containers ?? []).map((c) => [c.containerId, c])),
-    [bivacOptions],
+    if (!isBivac || warehouses.length > 0) return
+    warehousesApi.lookup(true).then(setWarehouses).catch(() => {})
+  }, [isBivac, warehouses.length])
+  const bivacWarehouseOptions = useMemo(
+    () =>
+      warehouses
+        .filter((w) => w.isActive && w.childCount === 0 && !w.isTransit && w.canUse !== false)
+        .map((w) => ({ value: String(w.id), label: `${w.warehouseCode} - ${w.warehouseName}` })),
+    [warehouses],
   )
+
+  // The last answer stays on screen while the next one is read (a warehouse just changed), so the rows do not blink.
+  const bivacOptions = isBivac && bivacOptionsRead !== null && bivacOptionsRead.key.startsWith(`${containerKey}|`) ? bivacOptionsRead.data : null
+  const bivacFresh = bivacOptionsRead?.key === optionsKey
+  const bivacOption = bivacOptions?.items.find((o) => String(o.itemId) === bivacItemId) ?? null
+  const bivacPieceOf = useMemo(
+    () => new Map((bivacItemId === null ? [] : (bivacOptions?.containers ?? [])).map((c) => [c.containerId, c])),
+    [bivacOptions, bivacItemId],
+  )
+  /** What a container's charge will be: the cost typed for it, else the cost of the piece it takes. */
+  const bivacCostOf = (containerId: number): number | null => bivacTyped[containerId] ?? bivacPieceOf.get(containerId)?.costBase ?? null
+  const bivacTotal = containerIds.reduce((sum, id) => sum + (bivacCostOf(Number(id)) ?? 0), 0)
 
   const movementData = useMemo(() => (movementContainers ?? []).map(containerOption), [movementContainers])
   const chosen = useMemo(
@@ -359,9 +385,12 @@ function NewChargeDialog({
     if (!date) found.date = 'Enter the charge date.'
     if (isBivac) {
       if (!bivacItemId) found.bivacItemId = 'Choose which BIVAC.'
-      else if (bivacOption && bivacOption.priced < bivacOption.containers)
-        found.bivacItemId = `${bivacOption.itemCode} has no BIVAC cost for ${bivacOption.missingPorts ?? 'some ports'}: set it on Item Definition (BIVAC cost per port).`
-      else if (bivacOption && (bivacOption.totalBase ?? 0) <= 0) found.bivacItemId = `${bivacOption.itemCode} costs 0 at these ports: nothing to charge.`
+      else {
+        // A container without a usable warehouse cannot give its piece: said per container, under the table.
+        const without = chosen.filter((c) => bivacFresh && bivacPieceOf.get(c.id)?.warehouseId == null).map((c) => c.ref)
+        if (without.length > 0)
+          found.bivac = `${without.slice(0, 3).join(', ')}${without.length > 3 ? ` and ${formatNumber(without.length - 3)} more` : ''}: choose the warehouse the BIVAC is taken from.`
+      }
       return { ...found, ...paymentFound() }
     }
     if (!currencyId) found.currencyId = 'Choose a currency.'
@@ -395,11 +424,25 @@ function NewChargeDialog({
         currencyId: isBivac ? (baseCurrency?.id ?? null) : currencyId === null ? null : Number(currencyId),
         rateType: 1,
         exchangeRate: isBivac || isBase ? 1 : rate,
-        totalAmount: isBivac ? (bivacOption?.totalBase ?? 0) : (total ?? 0),
+        // A BIVAC charge's amounts are worked out per container by the server (the piece's cost, or the typed one):
+        // the total is not used, and only has to pass the form's "above zero".
+        totalAmount: isBivac ? Math.max(round2(bivacTotal), 0.01) : (total ?? 0),
         splitRule: isBivac ? 'Same' : splitRule,
         allocationMethod: method,
         notes: notes.trim() || null,
         bivacItemId: isBivac && bivacItemId !== null ? Number(bivacItemId) : null,
+        ...(isBivac
+          ? {
+              bivac: containerIds
+                .map(Number)
+                .filter((id) => bivacWarehouses[id] !== undefined || bivacTyped[id] !== undefined)
+                .map((id) => ({
+                  containerId: id,
+                  warehouseId: bivacWarehouses[id] !== undefined ? Number(bivacWarehouses[id]) : null,
+                  costBase: bivacTyped[id] ?? null,
+                })),
+            }
+          : {}),
         ...chargePaymentRequest(isDeduction ? ON_ACCOUNT : payment),
       })
       setCreated(drafts)
@@ -465,8 +508,9 @@ function NewChargeDialog({
         </Table.ScrollContainer>
         {isBivac && !posted && (
           <Alert color="blue">
-            Posting a BIVAC charge also posts a BIVAC Out of 1 pc of {bivacOption?.itemCode ?? 'the BIVAC item'} from each container's
-            warehouse; cancelling the charge cancels it.
+            Posting a BIVAC charge also posts a BIVAC Out of 1 pc of {bivacOption?.itemCode ?? 'the BIVAC item'} from the warehouse
+            chosen for each container, oldest piece first; a charge nobody typed a cost for takes the cost of the piece it gets.
+            Cancelling the charge cancels its BIVAC Out.
           </Alert>
         )}
         {payment.paymentType === 1 && !isDeduction && !posted && (
@@ -609,10 +653,10 @@ function NewChargeDialog({
             label="Which BIVAC?"
             withAsterisk
             placeholder={containerIds.length === 0 ? 'Choose the containers first' : 'The BIVAC item'}
-            description={`Each container takes the item's cost at its port, in ${baseCode} (Item Definition › BIVAC cost per port)`}
+            description={`Each container takes the next oldest piece of the item in its warehouse, in ${baseCode}`}
             data={(bivacOptions?.items ?? []).map((o) => ({
               value: String(o.itemId),
-              label: `${o.itemCode} - ${o.itemName}${o.priced < o.containers ? ` (no cost for ${o.missingPorts ?? 'some ports'})` : ''}`,
+              label: `${o.itemCode} - ${o.itemName} (${formatNumber(o.onHandBase)} in stock)`,
             }))}
             value={bivacItemId}
             onChange={setBivacItemId}
@@ -680,8 +724,9 @@ function NewChargeDialog({
           <TextInput
             label={`Total amount (${baseCode})`}
             readOnly
-            value={bivacOption?.totalBase != null ? formatNumber(bivacOption.totalBase, 2) : '-'}
-            description="The sum of the costs at each container's port"
+            value={bivacItemId !== null && bivacPieceOf.size > 0 ? formatNumber(bivacTotal, 2) : '-'}
+            description="The sum of the containers' costs below"
+            data-bivac-total
           />
         )}
         <Textarea label="Notes" autosize minRows={1} maxLength={500} value={notes} onChange={(e) => setNotes(e.currentTarget.value)} />
@@ -715,33 +760,136 @@ function NewChargeDialog({
       </Radio.Group>
       )}
 
-      {chosen.length > 0 && (
+      {/* (124) A BIVAC charge: per container, the warehouse its piece is taken from and its cost - first in first out, or typed. */}
+      {isBivac && chosen.length > 0 && (
+        <Stack gap={6}>
+          <Table.ScrollContainer minWidth={560}>
+            <Table striped verticalSpacing={4} fz="sm" data-bivac-containers>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>Container</Table.Th>
+                  <Table.Th>Warehouse</Table.Th>
+                  <Table.Th ta="right">Cost ({baseCode})</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {chosen.map((row) => {
+                  const piece = bivacPieceOf.get(row.id)
+                  const typed = bivacTyped[row.id]
+                  const fifo = piece?.costBase ?? null
+                  return (
+                    <Table.Tr key={row.id} data-bivac-row={row.ref}>
+                      <Table.Td>{row.ref}</Table.Td>
+                      <Table.Td miw={200}>
+                        <Select
+                          size="xs"
+                          aria-label={`Warehouse of ${row.ref}`}
+                          placeholder={piece?.warehouseCode ? `${piece.warehouseCode} (the container's)` : "The container's warehouse"}
+                          data={bivacWarehouseOptions}
+                          value={bivacWarehouses[row.id] ?? null}
+                          onChange={(next) =>
+                            setBivacWarehouses((current) => {
+                              const copy = { ...current }
+                              if (next === null) delete copy[row.id]
+                              else copy[row.id] = next
+                              return copy
+                            })
+                          }
+                          clearable
+                          searchable
+                          comboboxProps={{ withinPortal: true }}
+                        />
+                        {bivacItemId !== null && piece && (
+                          <Text fz="xs" c={piece.warehouseId === null || !piece.hasPiece ? 'red' : 'dimmed'}>
+                            {piece.warehouseId === null
+                              ? 'No warehouse to take it from: choose one'
+                              : piece.hasPiece
+                                ? `${formatNumber(piece.availableBase)} in ${piece.warehouseCode}`
+                                : `No piece left in ${piece.warehouseCode}`}
+                          </Text>
+                        )}
+                      </Table.Td>
+                      <Table.Td ta="right" miw={170}>
+                        {bivacItemId === null ? (
+                          <Text span fz="sm" c="dimmed">choose the BIVAC</Text>
+                        ) : (
+                          <>
+                            <NumberInput
+                              size="xs"
+                              aria-label={`Cost of ${row.ref}`}
+                              // Empty = first in first out: the placeholder is the cost of the piece the container takes.
+                              placeholder={fifo !== null ? formatNumber(fifo, 2) : '—'}
+                              value={typed ?? ''}
+                              onChange={(next) => {
+                                const value = numberInputValue(next)
+                                setBivacTyped((current) => {
+                                  const copy = { ...current }
+                                  if (value === null) delete copy[row.id]
+                                  else copy[row.id] = value
+                                  return copy
+                                })
+                              }}
+                              min={0}
+                              decimalScale={2}
+                              thousandSeparator=","
+                              hideControls
+                              styles={{ input: { textAlign: 'right' } }}
+                            />
+                            <Text fz="xs" c="dimmed">
+                              {typed !== undefined
+                                ? fifo !== null
+                                  ? `Typed · first in first out ${formatNumber(fifo, 2)} (${typed - fifo >= 0 ? '+' : ''}${formatNumber(typed - fifo, 2)})`
+                                  : 'Typed'
+                                : piece?.hasPiece && piece.oldestDate
+                                  ? `Oldest piece: ${formatNumber(fifo, 2)} (${formatDateOnly(piece.oldestDate.slice(0, 10))})`
+                                  : fifo !== null
+                                    ? `Newest known cost: ${formatNumber(fifo, 2)}`
+                                    : ''}
+                            </Text>
+                          </>
+                        )}
+                      </Table.Td>
+                    </Table.Tr>
+                  )
+                })}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
+          <Text fz="xs" c="dimmed">
+            Each container takes the next oldest piece of the item in its warehouse (first in first out). Leave Cost empty to charge
+            what that piece cost, or type another cost: the stock still gives up the real piece.
+          </Text>
+          {errors.bivac && (
+            <Text fz="sm" c="red" data-bivac-error>
+              {errors.bivac}
+            </Text>
+          )}
+          {bivacItemId !== null && bivacFresh && chosen.some((c) => bivacPieceOf.get(c.id)?.warehouseId != null && bivacPieceOf.get(c.id)?.hasPiece === false) && (
+            <Alert color="orange" data-bivac-no-piece>
+              Some containers have no piece of {bivacOption?.itemCode ?? 'the BIVAC item'} left in their warehouse. The drafts can be
+              created, but they cannot be posted until the BIVAC is received there (Inventory In) or another warehouse is chosen.
+            </Alert>
+          )}
+        </Stack>
+      )}
+
+      {!isBivac && chosen.length > 0 && (
         <Table.ScrollContainer minWidth={320}>
           <Table striped verticalSpacing={4} fz="sm">
             <Table.Thead>
               <Table.Tr>
                 <Table.Th>Container</Table.Th>
-                {isBivac && <Table.Th>Port</Table.Th>}
                 <Table.Th ta="right">Pieces</Table.Th>
-                <Table.Th ta="right">Amount ({isBivac ? baseCode : code})</Table.Th>
+                <Table.Th ta="right">Amount ({code})</Table.Th>
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
               {chosen.map((row, index) => (
                 <Table.Tr key={row.id}>
                   <Table.Td>{row.ref}</Table.Td>
-                  {isBivac && <Table.Td>{bivacPortOf.get(row.id)?.portName ?? 'No port'}</Table.Td>}
                   <Table.Td ta="right">{formatNumber(row.pieces)}</Table.Td>
                   <Table.Td ta="right">
-                    {isBivac ? (
-                      bivacItemId === null ? (
-                        <Text span fz="sm" c="dimmed">choose the BIVAC</Text>
-                      ) : (() => {
-                        const portId = bivacPortOf.get(row.id)?.portId
-                        const cost = portId != null ? bivacCosts?.get(portId) : undefined
-                        return cost !== undefined ? formatNumber(cost, 2) : <Text span fz="sm" c="red">no cost for this port</Text>
-                      })()
-                    ) : preview ? (
+                    {preview ? (
                       isDeduction ? (
                         <Text span fz="sm" c="red">{formatNumber(-preview[index], 2)}</Text>
                       ) : (
@@ -756,7 +904,7 @@ function NewChargeDialog({
                 </Table.Tr>
               ))}
             </Table.Tbody>
-            {!isBivac && previewSum !== null && (
+            {previewSum !== null && (
               <Table.Tfoot>
                 <Table.Tr>
                   <Table.Th colSpan={2}>Total of the drafts</Table.Th>

@@ -28,6 +28,7 @@ interface FormValues {
   includeInLandedCost: boolean
   isRecoverableTax: boolean
   isDeduction: boolean
+  isBivac: boolean
   description: string
   isActive: boolean
 }
@@ -61,6 +62,7 @@ export function ChargeTypeFormModal({ mode, chargeType, onClose, onSaved }: Char
       includeInLandedCost: chargeType?.includeInLandedCost ?? true,
       isRecoverableTax: chargeType?.isRecoverableTax ?? false,
       isDeduction: chargeType?.isDeduction ?? false,
+      isBivac: chargeType?.isBivac ?? false,
       description: chargeType?.description ?? '',
       isActive: chargeType?.isActive ?? true,
     },
@@ -101,6 +103,8 @@ export function ChargeTypeFormModal({ mode, chargeType, onClose, onSaved }: Char
       includeInLandedCost: values.isRecoverableTax ? false : values.includeInLandedCost,
       isRecoverableTax: values.isRecoverableTax,
       isDeduction: values.isDeduction,
+      // A BIVAC charge is a cost: never a deduction (the server refuses both).
+      isBivac: values.isDeduction ? false : values.isBivac,
       description: values.description.trim() ? values.description.trim() : null,
       isActive: values.isActive,
       ...(mode === 'edit' ? { rowVersion } : {}),
@@ -181,6 +185,7 @@ export function ChargeTypeFormModal({ mode, chargeType, onClose, onSaved }: Char
         includeInLandedCost: fresh.includeInLandedCost,
         isRecoverableTax: fresh.isRecoverableTax,
         isDeduction: fresh.isDeduction,
+        isBivac: fresh.isBivac,
         description: fresh.description ?? '',
         isActive: fresh.isActive,
       })
@@ -300,8 +305,25 @@ export function ChargeTypeFormModal({ mode, chargeType, onClose, onSaved }: Char
               if (on) {
                 form.setFieldValue('includeInLandedCost', true)
                 form.setFieldValue('isRecoverableTax', false)
+                form.setFieldValue('isBivac', false)
               }
             }}
+          />
+        </Grid.Col>
+
+        <Grid.Col span={12}>
+          {/* Script 124: what makes a charge a BIVAC charge is this tick, not the type's code. Whether a used type may
+              still change it is the server's to say (its refusal is shown as it comes). */}
+          <Switch
+            label="BIVAC charge"
+            description={
+              deduction
+                ? 'A BIVAC charge is a cost: it cannot also be a deduction.'
+                : 'Names a BIVAC item and takes one piece of it out of stock, first in first out: the charge is what that piece cost. It cannot change once container charges use this type.'
+            }
+            disabled={deduction}
+            {...form.getInputProps('isBivac', { type: 'checkbox' })}
+            data-charge-type-bivac
           />
         </Grid.Col>
 

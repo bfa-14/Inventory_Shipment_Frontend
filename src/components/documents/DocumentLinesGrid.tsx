@@ -3,8 +3,9 @@ import { ActionIcon, Anchor, Group, Menu, NumberInput, Select, Table, Text, Text
 import { IconAlertTriangle, IconDotsVertical, IconExternalLink, IconTrash } from '@tabler/icons-react'
 import { Link } from 'react-router'
 import type { ItemLookupDto, ItemUnitDto } from '../../api/types'
-import { formatNumber, numberInputValue } from '../format'
+import { formatDateOnly, formatNumber, numberInputValue } from '../format'
 import { money, unitLabel } from './documentKind'
+import { fifoLineCost, fifoLineDifference } from './fifoCosts'
 import { notYoursNote } from './lineWarehouses'
 
 /**
@@ -49,6 +50,13 @@ export interface EditableLine {
    * never saved back as a real one.
    */
   costUnknown?: boolean
+  /* (124) FIRST IN FIRST OUT, on a BIVAC Out: whether the line's cost was typed (unitCost is then that cost and stays),
+     and what its pieces cost first in first out per unit of the line - on a draft the oldest pieces of its warehouse
+     now, with how many are there and when the oldest came in; on a posted document what the pieces taken cost. */
+  costTyped?: boolean
+  fifoUnitCost?: number | null
+  fifoAvailableBase?: number | null
+  fifoOldestDate?: string | null
 }
 
 interface DocumentLinesGridProps {
@@ -92,6 +100,11 @@ interface DocumentLinesGridProps {
    * passes its own words, since its server-side default is the item's last cost.
    */
   costHint?: string
+  /**
+   * (124) A BIVAC Out: the Unit Cost is proposed first in first out (the placeholder) and may be typed; under the Total
+   * Cost, what a typed cost differs by. costIsEditable is not read then.
+   */
+  fifoCosts?: boolean
   /** True on an Out — the grid then warns when a line asks for more than there is. */
   warnOnOverdraw: boolean
   readOnly: boolean
@@ -122,6 +135,7 @@ export function DocumentLinesGrid({
   costIsEditable,
   showCosts = true,
   costHint = 'Average cost is applied automatically',
+  fifoCosts = false,
   warnOnOverdraw,
   readOnly,
 }: DocumentLinesGridProps) {
@@ -165,12 +179,14 @@ export function DocumentLinesGrid({
     next?.focus()
   }
 
-  const total = (line: EditableLine) => line.quantity * line.unitCost
+  const fifo = fifoCosts && showCosts
+  const total = (line: EditableLine) => line.quantity * (fifo ? fifoLineCost(line, !readOnly) : line.unitCost)
   /* (94) Without the two cost columns the row is 260 px narrower; the empty and "add" rows span what is drawn. */
   const columnCount = showCosts ? 11 : 9
+  const warehouseCode = (id: number | null) => warehouses.find((w) => w.value === String(id))?.label.split(' - ')[0] ?? 'its warehouse'
 
   return (
-    <Table.ScrollContainer minWidth={showCosts ? 1240 : 980}>
+    <Table.ScrollContainer minWidth={showCosts ? (fifo ? 1280 : 1240) : 980}>
       <Table striped highlightOnHover verticalSpacing="xs">
         <Table.Thead>
           <Table.Tr>
@@ -181,7 +197,7 @@ export function DocumentLinesGrid({
             <Table.Th w={190}>Warehouse</Table.Th>
             <Table.Th w={90} ta="right">On Hand</Table.Th>
             <Table.Th w={100} ta="right">Qty</Table.Th>
-            {showCosts && <Table.Th w={130} ta="right">Unit Cost</Table.Th>}
+            {showCosts && <Table.Th w={fifo ? 170 : 130} ta="right">Unit Cost</Table.Th>}
             {showCosts && <Table.Th w={130} ta="right">Total Cost</Table.Th>}
             <Table.Th w={160}>Notes</Table.Th>
             <Table.Th w={84} />
@@ -354,7 +370,61 @@ export function DocumentLinesGrid({
                   )}
                 </Table.Td>
 
-                {showCosts && (
+                {/* (124) A BIVAC Out: the cost of the oldest pieces is the placeholder; a typed cost replaces it for the
+                    document (the stock still gives up the real pieces), and clearing the field goes back to it. */}
+                {fifo && (
+                  <Table.Td data-line-cost={line.key}>
+                    {readOnly ? (
+                      <>
+                        <Text fz="sm" ta="right">{formatNumber(line.unitCost, 2)}</Text>
+                        <Text fz="xs" ta="right" c="dimmed">
+                          {line.costTyped ? 'typed' : 'first in first out'}
+                        </Text>
+                      </>
+                    ) : (
+                      <>
+                        <NumberInput
+                          aria-label={`Unit cost of line ${index + 1}`}
+                          value={line.costTyped ? line.unitCost : ''}
+                          placeholder={line.fifoUnitCost != null ? formatNumber(line.fifoUnitCost, 2) : line.itemId === null ? '' : '—'}
+                          min={0}
+                          decimalScale={2}
+                          thousandSeparator=","
+                          onChange={(next) => {
+                            const typed = numberInputValue(next)
+                            onChange(line.key, typed === null ? { costTyped: false } : { costTyped: true, unitCost: typed, costUnknown: false })
+                          }}
+                        />
+                        {line.itemId !== null &&
+                          (line.costTyped ? (
+                            <Text fz="xs" ta="right" c="dimmed">
+                              Typed ·{' '}
+                              <Anchor component="button" type="button" fz="xs" onClick={() => onChange(line.key, { costTyped: false })}>
+                                Use first in first out
+                              </Anchor>
+                            </Text>
+                          ) : (
+                            <Tooltip
+                              multiline
+                              w={260}
+                              withArrow
+                              label={
+                                line.fifoAvailableBase
+                                  ? `First in first out: the oldest pieces in ${warehouseCode(line.warehouseId)} (${formatNumber(line.fifoAvailableBase)} there${line.fifoOldestDate ? `, the oldest from ${formatDateOnly(line.fifoOldestDate.slice(0, 10))}` : ''}). Type a cost to use another one.`
+                                  : `No piece left in ${warehouseCode(line.warehouseId)}: this is the newest cost known. The document cannot be posted until the pieces are there.`
+                              }
+                            >
+                              <Text fz="xs" ta="right" c={line.fifoAvailableBase === 0 ? 'red' : 'dimmed'}>
+                                {line.fifoAvailableBase === 0 ? `No piece left in ${warehouseCode(line.warehouseId)}` : 'First in first out'}
+                              </Text>
+                            </Tooltip>
+                          ))}
+                      </>
+                    )}
+                  </Table.Td>
+                )}
+
+                {showCosts && !fifo && (
                   <Table.Td data-line-cost={line.key}>
                     {readOnly || !costIsEditable ? (
                       <Tooltip
@@ -388,6 +458,20 @@ export function DocumentLinesGrid({
                 {showCosts && (
                   <Table.Td ta="right">
                     <Text fz="sm" fw={500}>{money(total(line), currencyCode)}</Text>
+                    {/* (124) What a typed cost differs by from first in first out, for the whole line. */}
+                    {fifo &&
+                      (() => {
+                        const difference = fifoLineDifference(line)
+                        if (difference === null) return null
+                        return (
+                          <Tooltip label={`Typed ${formatNumber(line.unitCost, 2)}; first in first out ${formatNumber(line.fifoUnitCost, 2)} per unit`} withArrow>
+                            <Text fz="xs" c={Math.abs(difference) < 0.005 ? 'dimmed' : 'orange'} data-line-difference={line.key}>
+                              difference {difference >= 0 ? '+' : '−'}
+                              {formatNumber(Math.abs(difference), 2)}
+                            </Text>
+                          </Tooltip>
+                        )
+                      })()}
                   </Table.Td>
                 )}
 

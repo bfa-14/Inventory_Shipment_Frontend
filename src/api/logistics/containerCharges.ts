@@ -193,13 +193,27 @@ export interface ContainerChargeDto extends ChargeFlags {
   updatedAtUtc: string | null
   updatedByName: string | null
   rowVersion: string
-  /** (97) A BIVAC / Inspection charge names its BIVAC item; posting it posts a BIVAC Out of 1 pc, cancelling it cancels that. */
+  /** (97) A BIVAC charge names its BIVAC item; posting it posts a BIVAC Out of 1 pc, cancelling it cancels that. */
   bivacItemId: number | null
   bivacItemCode: string | null
   bivacItemName: string | null
   bivacOutDocumentId: number | null
   bivacOutNumber: string | null
   bivacOutStatus: number | null
+  /** (124) The charge's type is ticked "BIVAC charge" (Configuration › Charge Types). */
+  isBivacType: boolean
+  /** (124) The warehouse the piece is taken from: the one named on the charge, else the container's own; null = none usable. */
+  bivacWarehouseId: number | null
+  bivacWarehouseCode: string | null
+  bivacWarehouseName: string | null
+  /** (124) The amount was typed and stays; false = the amount is the piece's cost, set again when the charge is posted. */
+  bivacCostTyped: boolean
+  /** (124) Posted: what the piece taken really cost, first in first out. */
+  bivacFifoCostBase: number | null
+  /** (124) A draft: what the oldest piece in the warehouse costs now, the pieces left there and the oldest one's date. */
+  bivacProposedCostBase: number | null
+  bivacAvailableBase: number | null
+  bivacOldestDate: string | null
   /** (113) 1 Cash, 2 On account; a cash charge: how and from where it was paid, and the payment its posting made. */
   paymentType: ChargePaymentType
   paymentMethodId: number | null
@@ -234,8 +248,13 @@ export interface CreateContainerChargeRequest {
   /** Null = the charge type's method. */
   allocationMethod: AllocationMethod | null
   notes: string | null
-  /** (97) Required for a BIV charge: each container then takes the item's cost at its port (base currency). */
+  /**
+   * (97, 124) Required for a BIVAC charge (a type ticked "BIVAC charge"): each container then takes what a piece of the
+   * item costs, first in first out, in the base currency - or the cost typed for it in `bivac`.
+   */
   bivacItemId?: number | null
+  /** (124) Per container, what differs from the default: its warehouse (null = the container's own), a typed cost (null = first in first out). */
+  bivac?: ContainerBivacRequest[]
   /** (113) 1 Cash, 2 On account (null = On account). Cash: posting the charge also pays it (a supplier payment). */
   paymentType?: ChargePaymentType | null
   paymentMethodId?: number | null
@@ -243,28 +262,52 @@ export interface CreateContainerChargeRequest {
   paymentReference?: string | null
 }
 
-/** (97) A BIVAC item a BIVAC charge on the chosen containers may name. */
+/** (97, 124) An active BIVAC item a BIVAC charge may name, with the pieces the company holds of it. */
 export interface BivacChargeOptionDto {
   itemId: number
   itemCode: string
   itemName: string
-  containers: number
-  /** The containers whose port has a cost for the item: all of them, or the charge is refused. */
-  priced: number
-  totalBase: number | null
-  missingPorts: string | null
+  onHandBase: number
 }
 
-export interface BivacContainerPortDto {
+/**
+ * (124) One container of a BIVAC charge about to be typed: the warehouse its piece would be taken from and what that piece
+ * costs. Containers sharing a warehouse take its pieces one after the other, oldest first.
+ */
+export interface BivacContainerPieceDto {
   containerId: number
   containerRef: string
-  portId: number | null
-  portName: string | null
+  itemId: number
+  /** The warehouse asked for, else the container's own; null = none usable. */
+  warehouseId: number | null
+  warehouseCode: string | null
+  warehouseName: string | null
+  availableBase: number
+  /** A piece is there for this container, after the containers before it. */
+  hasPiece: boolean
+  /** What that piece costs (base currency); without a piece, the newest known cost. */
+  costBase: number | null
+  oldestDate: string | null
 }
 
 export interface BivacChargeOptionsDto {
   items: BivacChargeOptionDto[]
-  containers: BivacContainerPortDto[]
+  /** Empty until an item is asked for. */
+  containers: BivacContainerPieceDto[]
+}
+
+export interface BivacChargeOptionsRequest {
+  containerIds: number[]
+  /** The warehouses chosen so far; a container left out takes its own. */
+  containers?: { containerId: number; warehouseId: number | null }[]
+  itemId?: number | null
+}
+
+/** (124) One container of a BIVAC charge: where its piece is taken from, and a typed cost. */
+export interface ContainerBivacRequest {
+  containerId: number
+  warehouseId?: number | null
+  costBase?: number | null
 }
 
 /** (113) How a container charge is paid: 1 Cash (posting it pays it), 2 On account (payable to its provider). */
@@ -274,9 +317,6 @@ export const CHARGE_PAYMENT_TYPES: { value: ChargePaymentType; label: string }[]
   { value: 1, label: 'Cash' },
   { value: 2, label: 'On account' },
 ]
-
-/** The charge type whose charges name a BIVAC item (script 97). */
-export const BIVAC_CHARGE_CODE = 'BIV'
 
 export interface UpdateContainerChargeRequest {
   movementId: number | null
@@ -294,6 +334,10 @@ export interface UpdateContainerChargeRequest {
   /** Method Manual: the shares per container line; they must add up to the amount (base). */
   manual: { containerLineId: number; amountBase: number }[]
   rowVersion: string | null
+  /** (124) A BIVAC charge: the warehouse its piece is taken from (null = as it is). */
+  bivacWarehouseId?: number | null
+  /** (124) A BIVAC charge: true = `amount` is typed and stays; false = first in first out (the amount is not used). */
+  bivacCostTyped?: boolean | null
   /** (113) 1 Cash, 2 On account (null = On account). Cash: posting the charge also pays it (a supplier payment). */
   paymentType?: ChargePaymentType | null
   paymentMethodId?: number | null
@@ -378,6 +422,9 @@ export interface ChargePostPreviewDto {
   toStockBase: number | null
   toCostOfSalesBase: number | null
   problem: string | null
+  /** (124) A BIVAC charge: `amountBase` is what it will be posted at (the piece it takes, or the typed cost). */
+  isBivac?: boolean
+  bivacWarehouseCode?: string | null
 }
 
 export const containerChargesApi = {
@@ -409,9 +456,9 @@ export const containerChargesApi = {
 
   remove: (id: number) => request<void>(`${BASE}/${id}`, { method: 'DELETE' }),
 
-  /** (97) The BIVAC items a BIVAC charge on these containers may name, and each container's port. */
-  bivacOptions: (containerIds: number[], signal?: AbortSignal) =>
-    request<BivacChargeOptionsDto>(`${BASE}/bivac-options`, { method: 'POST', body: { containerIds }, signal }),
+  /** (97, 124) The BIVAC items a BIVAC charge may name and, once an item is given, the piece each container would take. */
+  bivacOptions: (body: BivacChargeOptionsRequest, signal?: AbortSignal) =>
+    request<BivacChargeOptionsDto>(`${BASE}/bivac-options`, { method: 'POST', body, signal }),
 
   copyCandidates: (id: number, query: { search?: string; sameOrder: boolean }, signal?: AbortSignal) =>
     request<ChargeCopyCandidateDto[]>(`${BASE}/${id}/copy-candidates${toQueryString(query)}`, { signal }),

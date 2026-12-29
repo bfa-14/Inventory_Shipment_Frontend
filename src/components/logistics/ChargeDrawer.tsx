@@ -39,20 +39,21 @@ import { AttachmentsPanel, type AttachmentsSource } from '../attachments/Attachm
 import { movementsApi } from '../../api/logistics/movements'
 import { currenciesApi } from '../../api/masterdata/currencies'
 import { partiesApi } from '../../api/masterdata/parties'
+import { warehousesApi } from '../../api/masterdata/warehouses'
 import { allocationMethodLabel, chargeTypesApi, type ChargeTypeLookupDto } from '../../api/purchase/chargeTypes'
 import { purchaseDocumentsApi } from '../../api/purchase/documents'
-import type { CurrencyLookupDto, PartyLookupDto } from '../../api/types'
+import type { CurrencyLookupDto, PartyLookupDto, WarehouseLookupDto } from '../../api/types'
 import { useAuth } from '../../auth/useAuth'
 import { PERMISSIONS } from '../../navigation'
 import { CancelReasonModal } from '../documents/CancelReasonModal'
 import { dateLabel, stamp } from '../documents/documentKind'
-import { currencyLabel, formatMoney, formatNumber, numberInputValue } from '../format'
+import { currencyLabel, formatDateOnly, formatMoney, formatNumber, numberInputValue } from '../format'
 import { confirm } from '../ui/confirm'
 import { notify } from '../ui/notify'
 import { ApplyChargeModal } from './ApplyChargeModal'
 import { ChargePaymentPanel } from './ChargePaymentPanel'
 import { chargePaymentErrors, chargePaymentForm, chargePaymentRequest, ON_ACCOUNT, type ChargePaymentForm } from './chargePayment'
-import { lateChargeSentence, postPreviewProblem } from './lateCharges'
+import { postPreviewProblem, postPreviewSentence } from './lateCharges'
 
 interface ChargeDrawerProps {
   chargeId: number | null
@@ -77,6 +78,18 @@ interface Header {
   amount: number | null
   notes: string
   movementId: string | null
+  /** (124) A BIVAC charge: the warehouse its piece is taken from, and whether its cost is typed (else first in first out). */
+  bivacWarehouseId: string | null
+  bivacTyped: boolean
+}
+
+/** (124) The piece a BIVAC draft would take from a warehouse: what the drawer says under its Cost. */
+interface BivacPiece {
+  warehouseId: number | null
+  warehouseCode: string | null
+  costBase: number | null
+  availableBase: number | null
+  oldestDate: string | null
 }
 
 const CONTAINERS_ROUTE = '/logistics/containers'
@@ -97,6 +110,8 @@ function headerOf(dto: ContainerChargeDto): Header {
     amount: Math.abs(dto.amount),
     notes: dto.notes ?? '',
     movementId: dto.movementId === null ? null : String(dto.movementId),
+    bivacWarehouseId: dto.bivacWarehouseId === null ? null : String(dto.bivacWarehouseId),
+    bivacTyped: dto.bivacCostTyped,
   }
 }
 
@@ -171,6 +186,9 @@ function ChargeBody({
   const [currencies, setCurrencies] = useState<CurrencyLookupDto[]>([])
   const [providers, setProviders] = useState<PartyLookupDto[]>([])
   const [movementOptions, setMovementOptions] = useState<{ value: string; label: string }[]>([])
+  // (124) A BIVAC draft: the warehouses its piece may be taken from, and the piece of a warehouse just chosen.
+  const [warehouses, setWarehouses] = useState<WarehouseLookupDto[]>([])
+  const [pieceRead, setPieceRead] = useState<{ key: string; piece: BivacPiece } | null>(null)
 
   const [busy, setBusy] = useState<'save' | 'post' | 'cancel' | 'delete' | null>(null)
   const [cancelOpen, setCancelOpen] = useState(false)
@@ -239,6 +257,67 @@ function ChargeBody({
   }, [containerId, typeId, providerPartyId, currentMovementId, currentMovementNo])
 
   const editable = Boolean(dto?.canEdit && mayEdit)
+
+  /* (124) A BIVAC CHARGE takes one piece of its item out of a warehouse, first in first out, and costs what that piece
+     cost unless a cost is typed. The draft may change the warehouse and type (or clear) the cost. */
+  const isBivacCharge = dto?.isBivacType === true && dto.bivacItemId !== null
+  const bivacEditable = editable && isBivacCharge
+  const bivacContainerId = dto?.containerId ?? null
+  const bivacItem = dto?.bivacItemId ?? null
+  const storedBivacWarehouse = dto?.bivacWarehouseId ?? null
+  const chosenBivacWarehouse = header?.bivacWarehouseId ?? null
+
+  useEffect(() => {
+    if (!bivacEditable || warehouses.length > 0) return
+    warehousesApi.lookup(true, undefined, storedBivacWarehouse ?? undefined).then(setWarehouses).catch(() => {})
+  }, [bivacEditable, warehouses.length, storedBivacWarehouse])
+
+  // The piece of a warehouse just chosen (not saved yet): asked of the same question Add charge asks.
+  const pieceKey = `${bivacContainerId}|${bivacItem}|${chosenBivacWarehouse ?? ''}`
+  useEffect(() => {
+    if (!bivacEditable || bivacContainerId === null || bivacItem === null) return
+    if (chosenBivacWarehouse === null || chosenBivacWarehouse === String(storedBivacWarehouse ?? '')) return
+    const controller = new AbortController()
+    containerChargesApi
+      .bivacOptions(
+        { containerIds: [bivacContainerId], containers: [{ containerId: bivacContainerId, warehouseId: Number(chosenBivacWarehouse) }], itemId: bivacItem },
+        controller.signal,
+      )
+      .then((answer) => {
+        const piece = answer.containers[0]
+        if (piece) {
+          setPieceRead({
+            key: pieceKey,
+            piece: {
+              warehouseId: piece.warehouseId,
+              warehouseCode: piece.warehouseCode,
+              costBase: piece.costBase,
+              availableBase: piece.availableBase,
+              oldestDate: piece.hasPiece ? piece.oldestDate : null,
+            },
+          })
+        }
+      })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [bivacEditable, bivacContainerId, bivacItem, chosenBivacWarehouse, storedBivacWarehouse, pieceKey])
+
+  const bivacPiece: BivacPiece | null = !isBivacCharge || !dto
+    ? null
+    : chosenBivacWarehouse !== null && chosenBivacWarehouse !== String(storedBivacWarehouse ?? '')
+      ? pieceRead?.key === pieceKey
+        ? pieceRead.piece
+        : null
+      : {
+          warehouseId: dto.bivacWarehouseId,
+          warehouseCode: dto.bivacWarehouseCode,
+          costBase: dto.bivacProposedCostBase,
+          availableBase: dto.bivacAvailableBase,
+          oldestDate: dto.bivacOldestDate,
+        }
+  const bivacWarehouseOptions = warehouses
+    .filter((w) => (w.isActive && w.childCount === 0 && !w.isTransit && w.canUse !== false) || w.id === storedBivacWarehouse)
+    .map((w) => ({ value: String(w.id), label: `${w.warehouseCode} - ${w.warehouseName}` }))
   const currency = currencies.find((c) => String(c.id) === header?.currencyId)
   const isBase = currency ? currency.isBaseCurrency : header?.rate === 1
   const baseCode = currencies.find((c) => c.isBaseCurrency)?.currencyCode ?? 'USD'
@@ -287,8 +366,14 @@ function ChargeBody({
 
   async function save() {
     if (!dto || !header) return
-    if (!header.chargeTypeId || !header.date || header.amount === null || header.amount <= 0) {
-      notify.error('Charge type, date and an amount above zero are required.')
+    // (124) A BIVAC charge at first in first out types no amount: the server sets it from the piece.
+    const fifoBivac = isBivacCharge && !header.bivacTyped
+    if (!header.chargeTypeId || !header.date || (!fifoBivac && (header.amount === null || header.amount <= 0))) {
+      notify.error(
+        isBivacCharge
+          ? 'Type a cost above zero, or leave Cost empty to charge what the oldest piece cost.'
+          : 'Charge type, date and an amount above zero are required.',
+      )
       return
     }
     if (!isBase && (header.rate === null || header.rate <= 0)) {
@@ -312,7 +397,8 @@ function ChargeBody({
         currencyId: header.currencyId === null ? null : Number(header.currencyId),
         rateType: dto.rateType,
         exchangeRate: isBase ? 1 : header.rate,
-        amount: header.amount,
+        // Not used for a BIVAC charge at first in first out (the server takes the piece's cost): any amount above zero.
+        amount: fifoBivac ? Math.max(Math.abs(dto.amount), 0.01) : (header.amount ?? 0),
         allocationMethod: header.method,
         notes: header.notes.trim() || null,
         manual: isManual
@@ -321,6 +407,12 @@ function ChargeBody({
               .map(([lineId, value]) => ({ containerLineId: Number(lineId), amountBase: value ?? 0 }))
           : [],
         rowVersion: dto.rowVersion,
+        ...(isBivacCharge
+          ? {
+              bivacWarehouseId: header.bivacWarehouseId === null ? null : Number(header.bivacWarehouseId),
+              bivacCostTyped: header.bivacTyped,
+            }
+          : {}),
         ...chargePaymentRequest(deduction ? ON_ACCOUNT : payment),
       })
       adopt(next)
@@ -339,20 +431,19 @@ function ChargeBody({
       dto.containerStatus === OFFLOADED
         ? 'Post this charge? The goods are received: the item costs will be adjusted.'
         : 'Post this charge? It is locked once posted and counts in the item costs.'
-    if (dto.containerStatus === OFFLOADED) {
-      // (118) the split before the click (lateCharges.ts); a refusal the post would give is said now
-      try {
-        const previews = await containerChargesApi.postPreview([dto.id])
-        const problem = postPreviewProblem(previews)
-        if (problem) {
-          notify.error(problem)
-          return
-        }
-        const sentence = lateChargeSentence(previews)
-        if (sentence) first = `Post this charge? ${sentence}`
-      } catch {
-        // an API without the preview: the usual sentence
+    // (118, 124) said before the click (lateCharges.ts): the split of a late charge, the piece a BIVAC charge takes and
+    // its cost; a refusal the post would give is said now
+    try {
+      const previews = await containerChargesApi.postPreview([dto.id])
+      const problem = postPreviewProblem(previews)
+      if (problem) {
+        notify.error(problem)
+        return
       }
+      const sentence = postPreviewSentence(previews, baseCode)
+      if (sentence) first = `Post this charge? ${sentence}`
+    } catch {
+      // an API without the preview: the usual sentence
     }
     const go = await confirm({
       title: 'Post charge',
@@ -556,6 +647,9 @@ function ChargeBody({
               }}
               searchable
               allowDeselect={false}
+              // (124) What a BIVAC piece cost is in the base currency, and so is its charge.
+              disabled={bivacEditable}
+              description={bivacEditable ? 'A BIVAC charge is in the base currency' : undefined}
             />
             {isBase ? (
               <TextInput label="Exchange rate" value="1 (base currency)" readOnly />
@@ -575,17 +669,69 @@ function ChargeBody({
                 error={header.rate === null && !rateLoading ? 'No rate for this date — enter one.' : undefined}
               />
             )}
-            <NumberInput
-              label={chargeType?.isDeduction ? `Amount deducted (${code})` : `Amount (${code})`}
-              withAsterisk
-              value={header.amount ?? ''}
-              min={0}
-              decimalScale={2}
-              fixedDecimalScale
-              thousandSeparator=","
-              onChange={(next) => patch({ amount: numberInputValue(next) })}
-              description={`= ${amountBase === null ? '—' : formatMoney(amountBase, baseCode)}`}
-            />
+            {bivacEditable ? (
+              <>
+                {/* (124) Where the piece is taken from, and its cost: empty = first in first out (the placeholder is
+                    the cost of the oldest piece there), typed = that cost stays whatever the piece cost. */}
+                <Stack gap={2}>
+                  <Select
+                    label="Taken from (warehouse)"
+                    placeholder="Choose the warehouse"
+                    data={bivacWarehouseOptions}
+                    value={header.bivacWarehouseId}
+                    onChange={(next) => patch({ bivacWarehouseId: next })}
+                    searchable
+                    allowDeselect={false}
+                    data-bivac-warehouse
+                  />
+                  {bivacPiece && (
+                    <Text fz="xs" c={bivacPiece.warehouseId === null || !bivacPiece.availableBase ? 'red' : 'dimmed'} data-bivac-pieces>
+                      {bivacPiece.warehouseId === null
+                        ? 'No warehouse to take the piece from: choose one'
+                        : bivacPiece.availableBase
+                          ? `${formatNumber(bivacPiece.availableBase)} of ${dto.bivacItemCode ?? 'the item'} in ${bivacPiece.warehouseCode ?? 'it'}`
+                          : `No piece of ${dto.bivacItemCode ?? 'the item'} left in ${bivacPiece.warehouseCode ?? 'it'}`}
+                    </Text>
+                  )}
+                </Stack>
+                <Stack gap={2}>
+                  <NumberInput
+                    label={`Cost (${baseCode})`}
+                    placeholder={bivacPiece?.costBase != null ? formatNumber(bivacPiece.costBase, 2) : 'First in first out'}
+                    value={header.bivacTyped ? (header.amount ?? '') : ''}
+                    min={0}
+                    decimalScale={2}
+                    thousandSeparator=","
+                    onChange={(next) => {
+                      const value = numberInputValue(next)
+                      patch(value === null ? { bivacTyped: false } : { bivacTyped: true, amount: value })
+                    }}
+                    data-bivac-cost
+                  />
+                  <Text fz="xs" c="dimmed" data-bivac-cost-note>
+                    {header.bivacTyped
+                      ? bivacPiece?.costBase != null && header.amount !== null
+                        ? `Typed · first in first out ${formatNumber(bivacPiece.costBase, 2)} (${header.amount - bivacPiece.costBase >= 0 ? '+' : ''}${formatNumber(header.amount - bivacPiece.costBase, 2)}). Clear it to charge what the piece cost.`
+                        : 'Typed. Clear it to charge what the piece cost.'
+                      : bivacPiece?.oldestDate
+                        ? `First in first out: the oldest piece, ${formatNumber(bivacPiece.costBase, 2)} (${formatDateOnly(bivacPiece.oldestDate.slice(0, 10))}). Set again when the charge is posted.`
+                        : 'First in first out: the cost of the oldest piece when the charge is posted.'}
+                  </Text>
+                </Stack>
+              </>
+            ) : (
+              <NumberInput
+                label={chargeType?.isDeduction ? `Amount deducted (${code})` : `Amount (${code})`}
+                withAsterisk
+                value={header.amount ?? ''}
+                min={0}
+                decimalScale={2}
+                fixedDecimalScale
+                thousandSeparator=","
+                onChange={(next) => patch({ amount: numberInputValue(next) })}
+                description={`= ${amountBase === null ? '—' : formatMoney(amountBase, baseCode)}`}
+              />
+            )}
             <TextInput label="Description" maxLength={200} value={header.description} onChange={(e) => patch({ description: e.currentTarget.value })} />
             <Textarea
               label="Notes"
@@ -635,8 +781,27 @@ function ChargeBody({
                       `${dto.bivacOutNumber ?? `#${dto.bivacOutDocumentId}`}${dto.bivacOutStatus === 3 ? ' (cancelled)' : ''}`
                     )
                   ) : (
-                    'Posted with the charge: 1 pc from the container\'s warehouse'
+                    'Posted with the charge: 1 pc, the oldest in its warehouse'
                   )
+                }
+              />
+            )}
+            {/* (124) Where the piece comes from, what it cost first in first out, and what a typed cost differs by. */}
+            {isBivacCharge && (
+              <Field
+                label="Taken from"
+                value={dto.bivacWarehouseCode ? `${dto.bivacWarehouseCode} - ${dto.bivacWarehouseName ?? ''}` : 'No warehouse'}
+              />
+            )}
+            {isBivacCharge && (
+              <Field
+                label="Cost"
+                value={
+                  dto.bivacCostTyped
+                    ? dto.bivacFifoCostBase !== null
+                      ? `Typed · first in first out ${formatNumber(dto.bivacFifoCostBase, 2)} (difference ${dto.amountBase - dto.bivacFifoCostBase >= 0 ? '+' : ''}${formatNumber(dto.amountBase - dto.bivacFifoCostBase, 2)})`
+                      : 'Typed'
+                    : 'First in first out: what the piece cost'
                 }
               />
             )}

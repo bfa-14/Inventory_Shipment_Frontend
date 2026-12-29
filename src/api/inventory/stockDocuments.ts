@@ -174,6 +174,32 @@ export interface StockDocumentLineDto {
   notes: string | null
   /** Stock in this item and warehouse right now, so an Out can be warned about before it is posted. */
   onHandBase: number
+  /** (124) A BIVAC item: its pieces keep their own cost and leave oldest first (first in first out). */
+  isBivac: boolean
+  /** (124) The line's cost was typed (a BIVAC Out): it stays whatever its pieces cost. False: first in first out. */
+  costTyped: boolean
+  /**
+   * (124) What the line's pieces cost first in first out, per unit of the line: as posted, or on a draft what the oldest
+   * pieces of its warehouse cost now. Null for an item that is not a BIVAC item, and without View item costs.
+   */
+  fifoUnitCost: number | null
+  /** (124) A draft Out of a BIVAC item: its pieces in the line's warehouse, and when the oldest came in. */
+  fifoAvailableBase: number | null
+  fifoOldestDate: string | null
+}
+
+/** (124) What a line of a BIVAC Out would cost now, first in first out (POST api/inventory/stock/fifo-costs). */
+export interface FifoCostLineDto {
+  lineNo: number
+  itemId: number
+  warehouseId: number
+  isBivac: boolean
+  /** The item's pieces in the warehouse, and how many of the line's they cover (the lines above it taken first). */
+  availableBase: number
+  coveredBase: number
+  /** Per base unit; null without View item costs. An item that is not a BIVAC item: its average cost. */
+  unitCostBase: number | null
+  oldestDate: string | null
 }
 
 export interface StockDocumentFileDto {
@@ -193,6 +219,8 @@ export interface StockDocumentAuditDto {
 }
 
 export interface StockDocumentDto {
+  /** (124) A BIVAC Out: each line's cost is proposed first in first out and may be typed (costTyped on its lines). */
+  costTypable?: boolean
   id: number
   documentTypeId: number
   documentTypeCode: string
@@ -266,6 +294,11 @@ export interface SaveStockDocumentLine {
    * on an Out, which takes the current average cost.
    */
   unitCost?: number | null
+  /**
+   * (124) A BIVAC Out only: true = unitCost is a typed cost and stays; false or absent = first in first out (unitCost is
+   * not read). A reader without View item costs sends it as it was read, with no cost: the server keeps the typed one.
+   */
+  costTyped?: boolean | null
   notes?: string | null
 }
 
@@ -386,6 +419,13 @@ export const inventoryLookupsApi = {
       `/api/inventory/stock/on-hand?itemId=${itemId}&warehouseId=${warehouseId}`,
       { signal },
     ),
+
+  /**
+   * (124) What the lines of a BIVAC Out would cost now, first in first out: lines of the same item and warehouse take
+   * the pieces one after the other, in the order given. Asked as the lines are typed; nothing is written.
+   */
+  fifoCosts: (lines: { lineNo: number; itemId: number; warehouseId: number; quantityBase: number }[], signal?: AbortSignal) =>
+    request<FifoCostLineDto[]>('/api/inventory/stock/fifo-costs', { method: 'POST', body: { lines }, signal }),
 }
 
 /**
